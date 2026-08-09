@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Bash(npm run *)", "Bash(npm install *)", "Bash(npx *)",
+      "Bash(git add *)", "Bash(git commit *)", "Bash(git diff *)",
+      "Bash(mkdir *)", "Bash(mv *)", "Bash(cp *)"
+    ]
+  }
+}

@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Motion Telephone — Phase 0</title>
+<style>
+  :root {
+    --bg: #0e0f12;
+    --panel: #16181d;
+    --line: #2a2e37;
+    --fg: #e8eaee;
+    --dim: #8b919e;
+    --accent: #e8eaee;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--fg);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    overscroll-behavior: none;
+  }
+  #app { display: flex; flex-direction: column; height: 100%; }
+
+  #stage {
+    flex: 1 1 auto; min-height: 0;
+    display: grid; place-items: center;
+    position: relative;
+  }
+  /* キャンバスと経過インジケータを横並びに。インジケータの帯は常に確保しておき、
+     表示/非表示でキャンバスの寸法が変わらないようにする */
+  #frame { display: flex; align-items: center; }
+  #canvasWrap { position: relative; line-height: 0; }
+  #cv {
+    display: block;
+    background: #14161b;
+    border-radius: 4px;
+    touch-action: none;
+    cursor: crosshair;
+  }
+  #prog { display: block; }
+
+  /* カウントダウン表示。記録開始前のみ表示され、記録中は消える */
+  #countdown {
+    position: absolute; inset: 0;
+    display: none; place-items: center;
+    pointer-events: none;
+    font-size: clamp(64px, 18vmin, 180px);
+    font-weight: 200; font-variant-numeric: tabular-nums;
+    color: var(--fg); opacity: .35;
+  }
+  #countdown.on { display: grid; }
+
+  #ui {
+    flex: 0 0 auto;
+    border-top: 1px solid var(--line);
+    background: var(--panel);
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  /* 記録中は非表示にするが、レイアウトを保持してキャンバスの寸法を変えない
+     （display:none にするとキャンバスが拡大し、指と図形の対応がずれる） */
+  #ui.hidden { visibility: hidden; }
+
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .label { color: var(--dim); font-size: 11px; letter-spacing: .04em; min-width: 3.4em; }
+
+  button {
+    font: inherit; color: var(--fg);
+    background: #1e2128; border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 10px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: #454b58; }
+  button:disabled { opacity: .3; cursor: default; }
+  button.on { border-color: var(--accent); background: #262a33; }
+
+  .swatch { width: 44px; height: 36px; display: grid; place-items: center; padding: 0; }
+  .glyph { background: var(--fg); }
+  .glyph.circle { width: 16px; height: 16px; border-radius: 50%; }
+  .glyph.square { width: 15px; height: 15px; }
+  .glyph.triangle {
+    width: 0; height: 0; background: none;
+    border-left: 9px solid transparent; border-right: 9px solid transparent;
+    border-bottom: 16px solid var(--fg);
+  }
+  .size-btn { min-width: 38px; }
+
+  #tracks { display: flex; flex-direction: column; gap: 4px; }
+  .track {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--dim);
+    border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px 4px 10px;
+  }
+  .track b { color: var(--fg); font-weight: 500; }
+  .track .spacer { flex: 1; }
+  .track button { padding: 3px 8px; font-size: 11px; }
+
+  #hint { color: var(--dim); font-size: 11.5px; min-height: 1.5em; }
+  #hint em { color: var(--fg); font-style: normal; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <div id="frame">
+      <div id="canvasWrap">
+        <canvas id="cv"></canvas>
+        <div id="countdown"></div>
+      </div>
+      <canvas id="prog"></canvas>
+    </div>
+  </div>
+
+  <div id="ui">
+    <div class="row">
+      <span class="label">かたち</span>
+      <button class="swatch" data-shape="circle"><i class="glyph circle"></i></button>
+      <button class="swatch" data-shape="triangle"><i class="glyph triangle"></i></button>
+      <button class="swatch" data-shape="square"><i class="glyph square"></i></button>
+      <span class="label" style="margin-left:8px">おおきさ</span>
+      <button class="size-btn" data-size="1">小</button>
+      <button class="size-btn" data-size="2">中</button>
+      <button class="size-btn" data-size="3">大</button>
+    </div>
+
+    <div id="tracks"></div>
+
+    <div class="row">
+      <button id="export">Loop を JSON 出力（console）</button>
+      <button id="clear">全消去</button>
+      <span id="hint"></span>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+/* ---------- 不変条件（I1, I2, I4, I7）由来の定数 ---------- */
+const LOGICAL     = 1000;   // I7: 論理座標 1000x1000 固定
+const DURATION_MS = 5000;   // I1: 1ループ 5.0 秒固定
+const FPS         = 30;     // I1
+const N_SAMPLES   = DURATION_MS / 1000 * FPS;   // 150 点固定長
+const FRAME_MS    = DURATION_MS / N_SAMPLES;    // 33.333...ms
+const MAX_TRACKS  = 4;      // I4
+const COUNT_IN_MS = 3000;   // 第3章: 3秒のカウントダウン
+const RADIUS      = { 1: 40, 2: 70, 3: 110 };   // I2: サイズ3段階
+const SHAPES      = ['circle', 'triangle', 'square'];  // I2: 3種のみ
+const FG          = '#e8eaee';  // I2: 前景1色（トラック別の色分けはしない）
+
+/* ---------- 状態 ---------- */
+const state = {
+  mode: 'idle',          // idle | placed | countin | recording
+  shape: 'circle',
+  size: 2,
+  pending: null,         // { shape, size, x, y }
+  tracks: [],            // Track[]
+  loopStart: performance.now(),
+  countInStart: 0,
+  recStart: 0,
+  raw: [],               // 記録中の生ポインタ列 { t, x, y }（不定間隔）
+  pointerId: null,
+};
+
+const uid = () =>
+  (crypto.randomUUID ? crypto.randomUUID()
+                     : 'id-' + Math.random().toString(36).slice(2) + performance.now().toFixed(0));
+
+/* ---------- キャンバス（正方形レターボックス） ---------- */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const stage = document.getElementById('stage');
+const frame = document.getElementById('frame');
+const pcv = document.getElementById('prog');
+const pctx = pcv.getContext('2d');
+
+// インジケータはキャンバスの外（右の余白帯）に置く。
+// 帯幅と円の半径をキャンバス辺長に比例させ、走る円が画面上で
+// 「小」の円（論理半径 40）とちょうど同じ大きさになるようにする。
+const GUTTER_RATIO = 0.10;
+const GAP_RATIO    = 0.02;
+const prog = { w: 0, h: 0, r: 0 };
+
+function resize() {
+  const availW = Math.max(80, stage.clientWidth - 8);
+  const availH = Math.max(80, stage.clientHeight - 8);
+  const s = Math.max(80, Math.floor(Math.min(availH, availW / (1 + GUTTER_RATIO + GAP_RATIO))));
+  const dpr = window.devicePixelRatio || 1;
+  if (s === resize.last && dpr === resize.lastDpr) return;   // 無駄な再確保とちらつきを防ぐ
+  resize.last = s; resize.lastDpr = dpr;
+
+  cv.style.width = s + 'px';
+  cv.style.height = s + 'px';
+  cv.width = Math.round(s * dpr);
+  cv.height = Math.round(s * dpr);
+
+  prog.w = Math.round(s * GUTTER_RATIO);
+  prog.h = s;
+  prog.r = s * (RADIUS[1] / LOGICAL);   // 「小」の円と同じ見かけの大きさ
+  frame.style.gap = Math.round(s * GAP_RATIO) + 'px';
+  pcv.style.width = prog.w + 'px';
+  pcv.style.height = prog.h + 'px';
+  pcv.width = Math.round(prog.w * dpr);
+  pcv.height = Math.round(prog.h * dpr);
+}
+new ResizeObserver(resize).observe(stage);
+resize();
+
+// 画面座標 -> 論理座標（0..1000 にクランプ）。
+// inside はクランプ前にキャンバス矩形の内側だったか（= 図形が画面内にいるか）。
+function toLogical(clientX, clientY) {
+  const r = cv.getBoundingClientRect();
+  const x = (clientX - r.left) / r.width * LOGICAL;
+  const y = (clientY - r.top) / r.height * LOGICAL;
+  const inside = x >= 0 && x <= LOGICAL && y >= 0 && y <= LOGICAL;
+  return [Math.min(LOGICAL, Math.max(0, x)), Math.min(LOGICAL, Math.max(0, y)), inside];
+}
+
+/* ---------- 描画（I3: 図形以外は描かない・変形しない） ---------- */
+function pathShape(kind, x, y, r, rot) {
+  ctx.beginPath();
+  if (kind === 'circle') {
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    return;
+  }
+  const n = kind === 'triangle' ? 3 : 4;
+  const base = kind === 'triangle' ? -Math.PI / 2 : -Math.PI / 4;
+  for (let i = 0; i < n; i++) {
+    const a = base + rot + i * (Math.PI * 2 / n);
+    const px = x + Math.cos(a) * r, py = y + Math.sin(a) * r;
+    i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function drawShape(kind, x, y, r, rot) {
+  pathShape(kind, x, y, r, rot);
+  ctx.fillStyle = FG;
+  ctx.fill();
+}
+
+// 未記録の図形は輪郭のみ（記録済みトラックと見分けるため。記録中は呼ばれない）
+function drawGhost(kind, x, y, r) {
+  pathShape(kind, x, y, r, 0);
+  ctx.strokeStyle = FG;
+  ctx.globalAlpha = 0.45;
+  ctx.lineWidth = 4;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- 経過時間インジケータ（キャンバス外の専用キャンバスに描く） ----------
+   第3章「記録中は他のUIを一切表示しない」からの意図的な逸脱。
+   5秒の配分が身体で掴めないと記録が破綻するため、キャンバスの右隣に縦バーを置き、
+   「小」の円と同じ見かけの円を等速で走らせる。
+   描画領域（論理 1000x1000）には一切侵入しない。新しい語彙も導入しない。   */
+function drawProgress(u) {
+  const dpr = pcv.width / (prog.w || 1);
+  pctx.setTransform(1, 0, 0, 1, 0, 0);
+  pctx.clearRect(0, 0, pcv.width, pcv.height);
+  if (u === null) return;
+  pctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const cx = prog.w / 2, r = prog.r;
+  const y0 = r, y1 = prog.h - r;
+  const y = y0 + (y1 - y0) * Math.min(1, Math.max(0, u));   // 等速
+
+  pctx.beginPath();
+  pctx.moveTo(cx, y0);
+  pctx.lineTo(cx, y1);
+  pctx.strokeStyle = FG;
+  pctx.globalAlpha = 0.16;
+  pctx.lineWidth = Math.max(2, prog.w * 0.12);
+  pctx.lineCap = 'round';
+  pctx.stroke();
+  pctx.globalAlpha = 1;
+
+  pctx.beginPath();
+  pctx.arc(cx, y, r, 0, Math.PI * 2);
+  pctx.fillStyle = FG;
+  pctx.fill();
+}
+
+/* ---------- 再生（時間からインデックスを算出。フレーム加算はしない） ---------- */
+function sampleAt(track, ms) {
+  const p = ((ms % DURATION_MS) + DURATION_MS) % DURATION_MS / FRAME_MS;
+  const i = Math.floor(p), u = p - i;
+  const a = track.samples[i % N_SAMPLES];
+  const b = track.samples[(i + 1) % N_SAMPLES];
+  return [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
+}
+
+// 可視フラグは補間しない（段階関数）。visible 未定義のトラックは常に可視とみなす。
+function visibleAt(track, ms) {
+  if (!track.visible) return true;
+  const i = Math.floor(((ms % DURATION_MS) + DURATION_MS) % DURATION_MS / FRAME_MS);
+  return track.visible[i % N_SAMPLES] === 1;
+}
+
+function render(now) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const k = cv.width / LOGICAL;   // 論理座標 -> デバイス座標
+  ctx.setTransform(k, 0, 0, k, 0, 0);
+
+  const rec = state.mode === 'recording';
+  const frozen = state.mode === 'countin';   // カウントイン中は既存トラックを frame 0 で静止
+
+  for (const t of state.tracks) {
+    const ms = now - state.loopStart;
+    if (!frozen && !visibleAt(t, ms)) continue;        // 画面外に退場している間は描かない
+    if (frozen && t.visible && t.visible[0] !== 1) continue;
+    const [x, y, rot] = frozen ? t.samples[0] : sampleAt(t, ms);
+    drawShape(t.shape, x, y, RADIUS[t.size], rot);
+  }
+
+  if (state.pending) {
+    const p = state.pending;
+    // 記録中にポインタがキャンバス外へ出たら、その間は図形も画面から消える
+    if (rec) { if (p.inside !== false) drawShape(p.shape, p.x, p.y, RADIUS[p.size], 0); }
+    else drawGhost(p.shape, p.x, p.y, RADIUS[p.size]);
+  }
+
+  // カウントイン中は始点に停め、記録開始と同時に走り出す
+  drawProgress(rec ? (now - state.recStart) / DURATION_MS : frozen ? 0 : null);
+}
+
+function tick(now) {
+  if (state.mode === 'countin') {
+    const left = COUNT_IN_MS - (now - state.countInStart);
+    if (left <= 0) startRecording(now);
+    else countdownEl.textContent = String(Math.ceil(left / 1000));
+  }
+  if (state.mode === 'recording' && now - state.recStart >= DURATION_MS) {
+    finishRecording();
+  }
+  render(now);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+/* ---------- 記録（I5: ドラッグ軌跡の実時間記録のみ） ---------- */
+const countdownEl = document.getElementById('countdown');
+const ui = document.getElementById('ui');
+
+function hitPending(x, y) {
+  const p = state.pending;
+  if (!p) return false;
+  const r = RADIUS[p.size] + 40;   // 掴みやすさのための余裕
+  return (x - p.x) ** 2 + (y - p.y) ** 2 <= r * r;
+}
+
+cv.addEventListener('pointerdown', (e) => {
+  if (state.mode === 'countin' || state.mode === 'recording') return;
+  const [x, y] = toLogical(e.clientX, e.clientY);
+
+  if (!state.pending) {
+    if (state.tracks.length >= MAX_TRACKS) return;   // I4
+    state.pending = { shape: state.shape, size: state.size, x, y, inside: true };
+    state.mode = 'placed';
+    setHint();
+    return;
+  }
+  if (!hitPending(x, y)) {           // 図形から離れた場所 = 置き直し
+    state.pending.x = x; state.pending.y = y;
+    return;
+  }
+
+  // 図形を押し込んだ -> カウントイン開始
+  cv.setPointerCapture(e.pointerId);
+  state.pointerId = e.pointerId;
+  state.mode = 'countin';
+  state.countInStart = performance.now();
+  countdownEl.classList.add('on');
+  countdownEl.textContent = String(COUNT_IN_MS / 1000);
+  ui.classList.add('hidden');
+});
+
+cv.addEventListener('pointermove', (e) => {
+  if (e.pointerId !== state.pointerId) return;
+  const p = state.pending;
+  if (!p) return;
+
+  if (state.mode === 'countin') {           // 位置決め（記録はまだ始まっていない）
+    const [x, y] = toLogical(e.clientX, e.clientY);
+    p.x = x; p.y = y;
+    return;
+  }
+  if (state.mode !== 'recording') return;
+
+  const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  for (const ce of (events.length ? events : [e])) {
+    const [x, y, inside] = toLogical(ce.clientX, ce.clientY);
+    const t = Math.min(DURATION_MS, Math.max(0, (ce.timeStamp || performance.now()) - state.recStart));
+    // 画面外では座標を縁にクランプしたまま保持する。再入場した位置から現れる。
+    p.x = x; p.y = y; p.inside = inside;
+    state.raw.push({ t, x, y, v: inside ? 1 : 0 });
+  }
+});
+
+function endPointer(e) {
+  if (e.pointerId !== state.pointerId) return;
+  if (state.mode === 'countin') {          // 記録前に離した -> 中止
+    cancelCountIn();
+  }
+  // 記録中に離した場合は入力終了。残り時間は最後の位置を保持して 5 秒ぶん確定させる。
+  state.pointerId = null;
+}
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', endPointer);
+
+function cancelCountIn() {
+  state.mode = 'placed';
+  countdownEl.classList.remove('on');
+  ui.classList.remove('hidden');
+  setHint();
+}
+
+function startRecording(now) {
+  state.mode = 'recording';
+  state.recStart = now;
+  state.loopStart = now;                    // 既存トラックを同時発進させる（重ね録り）
+  state.pending.inside = true;              // 記録開始時点では必ず画面内にいる
+  state.raw = [{ t: 0, x: state.pending.x, y: state.pending.y, v: 1 }];
+  countdownEl.classList.remove('on');
+  // 記録中の表示は図形と経過インジケータのみ（HTMLパネルは隠したまま）
+}
+
+// 生の不定間隔サンプルを 1/30 秒グリッドへ線形補間でリサンプル（第2章）。
+// 座標は線形補間、可視フラグは直前サンプルの値を保持する段階関数として決める。
+function resample(raw, x0, y0) {
+  if (!raw.length) raw = [{ t: 0, x: x0, y: y0, v: 1 }];
+  if (raw[0].t > 0) raw.unshift({ t: 0, x: x0, y: y0, v: 1 });
+
+  const samples = [], visible = [];
+  let j = 0;
+  for (let i = 0; i < N_SAMPLES; i++) {
+    const t = i * FRAME_MS;
+    while (j < raw.length - 2 && raw[j + 1].t <= t) j++;
+    const a = raw[j], b = raw[j + 1];
+    let x, y, v = a.v;
+    if (!b || t <= a.t)        { x = a.x; y = a.y; }
+    else if (t >= b.t)         { x = b.x; y = b.y; v = b.v; }
+    else {
+      const u = (t - a.t) / (b.t - a.t);
+      x = a.x + (b.x - a.x) * u;
+      y = a.y + (b.y - a.y) * u;
+    }
+    samples.push([+x.toFixed(2), +y.toFixed(2), 0]);   // rotation は第1版では 0 固定
+    visible.push(v === 0 ? 0 : 1);
+  }
+  return { samples, visible };
+}
+
+function finishRecording() {
+  const p = state.pending;
+  const { samples, visible } = resample(state.raw, p.x, p.y);
+  state.tracks.push({ id: uid(), shape: p.shape, size: p.size, samples, visible });
+
+  state.pending = null;
+  state.raw = [];
+  state.pointerId = null;
+  state.mode = 'idle';
+  ui.classList.remove('hidden');
+  renderTracks();
+  setHint();
+}
+
+/* ---------- Loop の組み立てと出力 ---------- */
+function buildLoop() {
+  return {
+    id: uid(),
+    durationMs: DURATION_MS,
+    fps: FPS,
+    tracks: state.tracks,
+    authorId: 'local',
+    createdAt: Date.now(),
+  };
+}
+
+/* ---------- UI ---------- */
+const tracksEl = document.getElementById('tracks');
+const hintEl = document.getElementById('hint');
+const NAME = { circle: '円', triangle: '三角', square: '正方形' };
+const SIZE_NAME = { 1: '小', 2: '中', 3: '大' };
+
+function renderTracks() {
+  tracksEl.textContent = '';
+  state.tracks.forEach((t, i) => {
+    const row = document.createElement('div');
+    row.className = 'track';
+    const name = document.createElement('span');
+    const hidden = t.visible ? t.visible.filter((v) => v === 0).length : 0;
+    const exit = hidden ? `　退場 ${(hidden / FPS).toFixed(1)}秒` : '';
+    name.innerHTML = `トラック ${i + 1} — <b>${NAME[t.shape]}・${SIZE_NAME[t.size]}</b>${exit}`;
+    const spacer = document.createElement('span');
+    spacer.className = 'spacer';
+    const redo = document.createElement('button');
+    redo.textContent = '録り直し';
+    redo.onclick = () => {
+      if (state.mode !== 'idle' && state.mode !== 'placed') return;
+      const [x, y] = t.samples[0];
+      state.tracks.splice(i, 1);
+      state.pending = { shape: t.shape, size: t.size, x, y };
+      renderTracks(); setHint();
+    };
+    const del = document.createElement('button');
+    del.textContent = '削除';
+    del.onclick = () => {
+      if (state.mode !== 'idle' && state.mode !== 'placed') return;
+      state.tracks.splice(i, 1);
+      renderTracks(); setHint();
+    };
+    row.append(name, spacer, redo, del);
+    tracksEl.append(row);
+  });
+  syncPalette();
+}
+
+function syncPalette() {
+  const full = state.tracks.length >= MAX_TRACKS;
+  document.querySelectorAll('[data-shape]').forEach((b) => {
+    b.classList.toggle('on', b.dataset.shape === state.shape);
+    b.disabled = full && !state.pending;
+  });
+  document.querySelectorAll('[data-size]').forEach((b) => {
+    b.classList.toggle('on', +b.dataset.size === state.size);
+    b.disabled = full && !state.pending;
+  });
+  document.getElementById('export').disabled = state.tracks.length === 0;
+  document.getElementById('clear').disabled = state.tracks.length === 0 && !state.pending;
+}
+
+function setHint() {
+  let msg;
+  if (state.pending) {
+    msg = '図形を<em>押し込む</em>と 3 秒後に記録開始。離れた場所を押すと置き直し。'
+        + '記録中に<em>キャンバスの外へ出す</em>と、その間だけ図形は退場する。';
+  } else if (state.tracks.length >= MAX_TRACKS) {
+    msg = `図形は最大 ${MAX_TRACKS} 個です。`;
+  } else if (state.tracks.length === 0) {
+    msg = 'かたちとおおきさを選び、キャンバスを押して図形を置く。';
+  } else {
+    msg = 'キャンバスを押して次の図形を置く（既存の動きを見ながら重ね録り）。';
+  }
+  hintEl.innerHTML = msg;
+  syncPalette();
+}
+
+document.querySelectorAll('[data-shape]').forEach((b) => {
+  b.onclick = () => {
+    state.shape = b.dataset.shape;
+    if (state.pending) state.pending.shape = state.shape;
+    syncPalette();
+  };
+});
+document.querySelectorAll('[data-size]').forEach((b) => {
+  b.onclick = () => {
+    state.size = +b.dataset.size;
+    if (state.pending) state.pending.size = state.size;
+    syncPalette();
+  };
+});
+
+document.getElementById('export').onclick = () => {
+  const loop = buildLoop();
+  console.log(loop);
+  console.log(JSON.stringify(loop));
+  hintEl.innerHTML = `Loop を console に出力しました（${loop.tracks.length} トラック × ${N_SAMPLES} サンプル）。`;
+};
+
+document.getElementById('clear').onclick = () => {
+  if (state.mode === 'countin' || state.mode === 'recording') return;
+  state.tracks = [];
+  state.pending = null;
+  renderTracks(); setHint();
+};
+
+// 妥当性の自己チェック（不変条件が壊れていないか）
+console.assert(N_SAMPLES === 150, 'samples は 150 点固定');
+console.assert(SHAPES.length === 3, '図形は 3 種のみ');
+void SHAPES;
+
+renderTracks();
+setHint();
+})();
+</script>
+</body>
+</html>

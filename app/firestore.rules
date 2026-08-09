@@ -1,0 +1,26 @@
+rules_version = '2';
+
+/* 匿名認証済みのユーザーだけが部屋を読み書きできる。
+   合言葉（4文字の部屋コード）を知っている人だけが辿り着ける前提の、
+   身内で遊ぶ想定の緩い規則。公開の場に置く場合は締めること。 */
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /rooms/{code} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null;
+      allow update: if request.auth != null;
+      allow delete: if false;
+
+      match /chains/{chainId} {
+        allow read, write: if request.auth != null;
+
+        match /steps/{stepId} {
+          allow read: if request.auth != null;
+          // 一度書かれたステップは上書きさせない（伝言の履歴を壊さないため）
+          allow create: if request.auth != null;
+          allow update, delete: if false;
+        }
+      }
+    }
+  }
+}
